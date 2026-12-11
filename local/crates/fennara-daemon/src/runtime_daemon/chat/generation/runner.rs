@@ -757,7 +757,7 @@ where
         }
 
         let deepseek_reasoning = streamed.completion.deepseek_reasoning.as_deref();
-        let stored_reasoning = if model.starts_with("deepseek/") {
+        let stored_reasoning = if is_deepseek_model(&model) {
             deepseek_reasoning
         } else {
             streamed.reasoning_content.as_deref()
@@ -1144,47 +1144,57 @@ fn summary_budgets_for_model(
     reasoning_effort: &str,
     trace: &trace::TraceRecorder,
 ) -> Option<context_compaction::SummaryBudgets> {
-    match providers::model_context_estimate(provider_settings, model, reasoning_effort) {
-        Ok(estimate) => {
-            if let Some(usable) = estimate.usable_input_tokens {
-                Some(
-                    context_compaction::SummaryBudgets::from_model_context(
-                        usable,
-                        estimate.raw_context_tokens,
+    let budgets =
+        match providers::model_context_estimate(provider_settings, model, reasoning_effort) {
+            Ok(estimate) => {
+                if let Some(usable) = estimate.usable_input_tokens {
+                    Some(
+                        context_compaction::SummaryBudgets::from_model_context(
+                            usable,
+                            estimate.raw_context_tokens,
+                        )
+                        .with_model_output_limit(estimate.max_output_tokens),
                     )
-                    .with_model_output_limit(estimate.max_output_tokens),
-                )
-            } else {
-                let local_unknown_context = is_unknown_local_context_model(model);
-                let fallback_context_tokens = if local_unknown_context {
-                    context_compaction::SummaryBudgets::unknown_local_context_fallback_tokens()
                 } else {
-                    context_compaction::SummaryBudgets::unknown_context_fallback_tokens()
-                };
-                trace.warn(
-                    "context.summary.unknown_model_limit",
-                    "fallback",
-                    json!({
-                        "fallback_context_tokens": fallback_context_tokens,
-                        "local_unknown_context": local_unknown_context
-                    }),
-                );
-                Some(if local_unknown_context {
-                    context_compaction::SummaryBudgets::for_unknown_local_context()
-                } else {
-                    context_compaction::SummaryBudgets::for_unknown_context()
-                })
+                    let local_unknown_context = is_unknown_local_context_model(model);
+                    let fallback_context_tokens = if local_unknown_context {
+                        context_compaction::SummaryBudgets::unknown_local_context_fallback_tokens()
+                    } else {
+                        context_compaction::SummaryBudgets::unknown_context_fallback_tokens()
+                    };
+                    trace.warn(
+                        "context.summary.unknown_model_limit",
+                        "fallback",
+                        json!({
+                            "fallback_context_tokens": fallback_context_tokens,
+                            "local_unknown_context": local_unknown_context
+                        }),
+                    );
+                    Some(if local_unknown_context {
+                        context_compaction::SummaryBudgets::for_unknown_local_context()
+                    } else {
+                        context_compaction::SummaryBudgets::for_unknown_context()
+                    })
+                }
             }
-        }
-        Err(error) => {
-            trace.warn(
-                "context.summary.budget_unavailable",
-                "skipped",
-                json!({ "error_code": error.code(), "message": error.user_message() }),
-            );
-            None
-        }
-    }
+            Err(error) => {
+                trace.warn(
+                    "context.summary.budget_unavailable",
+                    "skipped",
+                    json!({ "error_code": error.code(), "message": error.user_message() }),
+                );
+                None
+            }
+        };
+    budgets.map(|mut budgets| {
+        budgets.count_deepseek_reasoning = is_deepseek_model(model);
+        budgets
+    })
+}
+
+fn is_deepseek_model(model: &str) -> bool {
+    providers::ModelRef::parse(model)
+        .is_ok_and(|reference| reference.provider.as_str() == providers::ProviderId::DEEPSEEK)
 }
 
 fn is_unknown_local_context_model(model: &str) -> bool {
@@ -1234,12 +1244,14 @@ fn bounded_replay_after_summary_failure_before_sequence_optional(
             budgets.summary_replay_budget_tokens,
             budgets.tail_budget_tokens,
             before_sequence,
+            budgets.count_deepseek_reasoning,
         )
     } else {
         store::replay_messages_with_summary_and_exact_tail_budget(
             chat_id,
             budgets.summary_replay_budget_tokens,
             budgets.tail_budget_tokens,
+            budgets.count_deepseek_reasoning,
         )
     };
     match replay {
@@ -1362,9 +1374,14 @@ async fn try_create_context_summary(
             chat_id,
             budgets.tail_budget_tokens,
             before_sequence,
+            budgets.count_deepseek_reasoning,
         )?
     } else {
-        store::context_summary_candidate(chat_id, budgets.tail_budget_tokens)?
+        store::context_summary_candidate(
+            chat_id,
+            budgets.tail_budget_tokens,
+            budgets.count_deepseek_reasoning,
+        )?
     };
     let Some(candidate) = candidate else {
         return Ok(None);
@@ -1466,6 +1483,13 @@ fn is_clean_context_summary_finish_reason(reason: &providers::FinishReason) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deepseek_reasoning_budget_selects_the_parsed_provider() {
+        assert!(is_deepseek_model("DeepSeek/deepseek-reasoner"));
+        assert!(!is_deepseek_model("openrouter/deepseek/deepseek-reasoner"));
+        assert!(!is_deepseek_model("deepseek/"));
+    }
 
     #[test]
     fn deepseek_tool_continuation_preserves_reasoning_exactly() {

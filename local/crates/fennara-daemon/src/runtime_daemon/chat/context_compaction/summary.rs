@@ -1,5 +1,5 @@
 use super::{
-    tokens::estimate_text_tokens,
+    tokens::{estimate_byte_tokens, estimate_text_tokens},
     types::{ContextSummaryChunk, ReplayGroup, ReplayRow},
 };
 
@@ -20,6 +20,7 @@ pub(crate) struct SummaryBudgets {
     pub(crate) summary_trigger_tokens: usize,
     pub(crate) tail_budget_tokens: usize,
     pub(crate) summary_replay_budget_tokens: usize,
+    pub(crate) count_deepseek_reasoning: bool,
     model_output_max_tokens: Option<u32>,
 }
 
@@ -55,6 +56,7 @@ impl SummaryBudgets {
             summary_trigger_tokens,
             tail_budget_tokens,
             summary_replay_budget_tokens,
+            count_deepseek_reasoning: false,
             model_output_max_tokens: None,
         }
     }
@@ -115,11 +117,12 @@ pub(crate) fn select_next_summary_candidate(
     groups: &[ReplayGroup],
     summaries: &[ContextSummaryChunk],
     tail_budget_tokens: usize,
+    count_deepseek_reasoning: bool,
 ) -> Option<SummaryCandidate> {
     if groups.is_empty() {
         return None;
     }
-    let tail_start = exact_tail_start_index(groups, tail_budget_tokens);
+    let tail_start = exact_tail_start_index(groups, tail_budget_tokens, count_deepseek_reasoning);
     if tail_start == 0 {
         return None;
     }
@@ -277,12 +280,13 @@ pub(crate) fn select_summary_chunks_for_replay<'a>(
 pub(crate) fn apply_exact_tail_replay(
     groups: Vec<ReplayGroup>,
     tail_budget_tokens: usize,
+    count_deepseek_reasoning: bool,
 ) -> Vec<ReplayGroup> {
     if groups.is_empty() {
         return groups;
     }
 
-    let tail_start = exact_tail_start_index(&groups, tail_budget_tokens);
+    let tail_start = exact_tail_start_index(&groups, tail_budget_tokens, count_deepseek_reasoning);
     let mut selected = groups
         .iter()
         .take(tail_start)
@@ -293,7 +297,11 @@ pub(crate) fn apply_exact_tail_replay(
     selected
 }
 
-fn exact_tail_start_index(groups: &[ReplayGroup], tail_budget_tokens: usize) -> usize {
+fn exact_tail_start_index(
+    groups: &[ReplayGroup],
+    tail_budget_tokens: usize,
+    count_deepseek_reasoning: bool,
+) -> usize {
     if groups.is_empty() {
         return 0;
     }
@@ -304,7 +312,7 @@ fn exact_tail_start_index(groups: &[ReplayGroup], tail_budget_tokens: usize) -> 
     let mut total = 0usize;
     let mut start = groups.len();
     for (index, group) in groups.iter().enumerate().rev() {
-        let tokens = estimate_group_tokens(group);
+        let tokens = estimate_group_tokens(group, count_deepseek_reasoning);
         let next = total.saturating_add(tokens);
         if total > 0 && next > tail_budget_tokens {
             break;
@@ -318,17 +326,22 @@ fn exact_tail_start_index(groups: &[ReplayGroup], tail_budget_tokens: usize) -> 
     start.min(groups.len() - 1)
 }
 
-fn estimate_group_tokens(group: &ReplayGroup) -> usize {
+fn estimate_group_tokens(group: &ReplayGroup, count_deepseek_reasoning: bool) -> usize {
     group
         .rows
         .iter()
-        .map(estimate_row_tokens)
+        .map(|row| estimate_row_tokens(row, count_deepseek_reasoning))
         .sum::<usize>()
         .max(1)
 }
 
-fn estimate_row_tokens(row: &ReplayRow) -> usize {
+fn estimate_row_tokens(row: &ReplayRow, count_deepseek_reasoning: bool) -> usize {
     let mut tokens = estimate_text_tokens(&row.content);
+    if count_deepseek_reasoning {
+        if let Some(reasoning) = &row.deepseek_reasoning {
+            tokens = tokens.saturating_add(estimate_byte_tokens(reasoning.byte_len()));
+        }
+    }
     if let Some(tool_calls_json) = row.tool_calls_json.as_deref() {
         tokens = tokens.saturating_add(estimate_text_tokens(tool_calls_json));
     }
@@ -508,7 +521,7 @@ mod tests {
         ];
         let summaries = vec![summary(1, 2)];
 
-        let candidate = select_next_summary_candidate(&groups, &summaries, 125).unwrap();
+        let candidate = select_next_summary_candidate(&groups, &summaries, 125, false).unwrap();
 
         assert_eq!(candidate.covered_start_sequence, 1);
         assert_eq!(candidate.covered_end_sequence, 3);
@@ -595,7 +608,7 @@ mod tests {
             group(2, &"tail ".repeat(100)),
         ];
 
-        let replay = apply_exact_tail_replay(groups, 20);
+        let replay = apply_exact_tail_replay(groups, 20, false);
 
         assert_eq!(replay[0].rows[0].sequence, 0);
         assert_eq!(replay[1].rows[0].sequence, 2);

@@ -42,8 +42,8 @@ pub(crate) use request::build_messages;
 pub(crate) use stream::FinishReason;
 #[allow(unused_imports)]
 pub(crate) use types::{
-    ChatCompletion, ChatRequest, MalformedToolCall, ProviderId, ProviderSettings, StreamItem,
-    ToolCallObservation,
+    ChatCompletion, ChatRequest, MalformedToolCall, ModelRef, ProviderId, ProviderSettings,
+    StreamItem, ToolCallObservation,
 };
 
 #[derive(Clone, Debug, Serialize)]

@@ -6,7 +6,10 @@ use std::{
     time::Duration,
 };
 
-use super::{providers::custom::CustomProviderConfig, settings};
+use super::{
+    providers::{ModelRef, ProviderId, custom::CustomProviderConfig},
+    settings,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ModelTrace {
@@ -759,14 +762,17 @@ fn built_in_model_trace_from_selection(model: &str) -> Option<ModelTrace> {
     if model.is_empty() {
         return None;
     }
+    if let Ok(reference) = ModelRef::parse(model) {
+        if reference.provider.as_str() == ProviderId::DEEPSEEK {
+            return build_model_trace(reference.provider.to_string(), reference.model.to_string());
+        }
+    }
     let (provider_id, model_id) = if let Some(model_id) = model.strip_prefix("ollama/") {
         ("ollama", model_id.trim())
     } else if let Some(model_id) = model.strip_prefix("ollama-cloud/") {
         ("ollama-cloud", model_id.trim())
     } else if let Some(model_id) = model.strip_prefix("lmstudio/") {
         ("lmstudio", model_id.trim())
-    } else if let Some(model_id) = model.strip_prefix("deepseek/") {
-        ("deepseek", model_id.trim())
     } else if let Some(model_id) = model.strip_prefix("zai/") {
         ("zai", model_id.trim())
     } else if let Some(model_id) = model.strip_prefix("openai/") {
@@ -833,6 +839,14 @@ fn build_model_trace(provider_id: String, model_id: String) -> Option<ModelTrace
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deepseek_reasoning_budget_uses_normalized_persisted_provider_identity() {
+        let trace = model_trace_from_selection("DeepSeek/deepseek-reasoner", &[])
+            .expect("mixed-case model provider is valid");
+        assert_eq!(trace.provider_id, "deepseek");
+        assert_eq!(trace.model_id, "deepseek-reasoner");
+    }
 
     fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
         let mut statement = conn
