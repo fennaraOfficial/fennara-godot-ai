@@ -194,6 +194,8 @@ where
     let mut text_parts: Vec<String> = Vec::new();
     let mut reasoning_details: Vec<Value> = Vec::new();
     let mut reasoning_text_parts: Vec<String> = Vec::new();
+    let is_deepseek = request.model.provider.id.as_str() == super::super::ProviderId::DEEPSEEK;
+    let mut deepseek_reasoning = String::new();
     let mut tool_entries: HashMap<usize, Value> = HashMap::new();
     let mut final_usage: Option<Usage> = None;
     let mut finish_reason = FinishReason::Stop;
@@ -333,7 +335,12 @@ where
 
                 let delta = choice.get("delta");
                 if let Some(delta) = delta {
-                    if let Some(raw_reasoning) = delta.get("reasoning").and_then(Value::as_str) {
+                    let reasoning_key = if is_deepseek {
+                        "reasoning_content"
+                    } else {
+                        "reasoning"
+                    };
+                    if let Some(raw_reasoning) = delta.get(reasoning_key).and_then(Value::as_str) {
                         if !raw_reasoning.is_empty() {
                             if !saw_first_reasoning {
                                 saw_first_reasoning = true;
@@ -348,10 +355,17 @@ where
                                     );
                                 }
                             }
-                            reasoning_text_parts.push(raw_reasoning.to_string());
+                            let display_reasoning = if is_deepseek {
+                                // These are deltas, including whitespace and repeated chunks.
+                                deepseek_reasoning.push_str(raw_reasoning);
+                                deepseek_reasoning.clone()
+                            } else {
+                                reasoning_text_parts.push(raw_reasoning.to_string());
+                                raw_reasoning.to_string()
+                            };
                             if !on_event(StreamEvent::ReasoningDelta {
                                 id: "reasoning".to_string(),
-                                text: raw_reasoning.to_string(),
+                                text: display_reasoning,
                             })
                             .await?
                             {
@@ -535,6 +549,7 @@ where
     );
 
     Ok(ChatCompletion {
+        deepseek_reasoning: (!deepseek_reasoning.is_empty()).then_some(deepseek_reasoning),
         content: text_parts.join(""),
         tool_calls: classified.tool_calls,
         finish_reason,
@@ -796,6 +811,7 @@ fn partial_completion(
     let classified = classify_tool_calls(&tool_entries);
     let finish_reason = effective_finish_reason(finish_reason, &classified.observation);
     ChatCompletion {
+        deepseek_reasoning: None,
         content: text_parts.join(""),
         tool_calls: classified.tool_calls,
         finish_reason,
@@ -805,6 +821,7 @@ fn partial_completion(
 
 fn empty_completion(finish_reason: FinishReason) -> ChatCompletion {
     ChatCompletion {
+        deepseek_reasoning: None,
         content: String::new(),
         tool_calls: Vec::new(),
         finish_reason,
@@ -1186,6 +1203,47 @@ mod tests {
         server.await.unwrap();
         assert_eq!(completion.content, "ok");
         assert_eq!(statuses.lock().await.as_slice(), ["Retrying request..."]);
+    }
+
+    #[tokio::test]
+    async fn built_in_deepseek_reads_reasoning_content_from_sse() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"  fixture reasoning  \"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"  fixture reasoning  \"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+        );
+        let (addr, server, _) = serve_once(200, sse).await;
+        let mut request = test_request(format!("http://{addr}"));
+        request.model.provider.id = ProviderId::unchecked(ProviderId::DEEPSEEK);
+        let chunks = Arc::new(Mutex::new(Vec::new()));
+        let completion = stream_chat(&request, None, {
+            let chunks = Arc::clone(&chunks);
+            move |event| {
+                let chunks = Arc::clone(&chunks);
+                async move {
+                    if let StreamEvent::ReasoningDelta { text, .. } = event {
+                        chunks.lock().await.push(text);
+                    }
+                    Ok(true)
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(completion.content, "ok");
+        assert_eq!(
+            chunks.lock().await.as_slice(),
+            [
+                "  fixture reasoning  ",
+                "  fixture reasoning    fixture reasoning  "
+            ]
+        );
+        assert_eq!(
+            completion.deepseek_reasoning.as_deref(),
+            Some("  fixture reasoning    fixture reasoning  ")
+        );
     }
 
     #[tokio::test]

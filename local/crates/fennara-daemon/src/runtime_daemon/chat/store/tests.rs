@@ -469,6 +469,32 @@ fn internal_tool_call_ids_allow_same_provider_id_across_generations() {
 }
 
 #[test]
+fn deepseek_reasoning_is_preserved_only_for_matching_exact_assistant_rows() {
+    let conn = Connection::open_in_memory().unwrap();
+    create_tool_persistence_schema(&conn);
+    conn.execute_batch(
+        "
+        INSERT INTO chats
+          (id, title, model, reasoning_effort, created_at_ms, updated_at_ms)
+          VALUES ('chat_1', 'Chat', 'deepseek/deepseek-reasoner', 'medium', 1, 1);
+        INSERT INTO chat_messages
+          (id, chat_id, role, status, content, provider_id, reasoning_content,
+           sequence, created_at_ms, updated_at_ms)
+          VALUES
+            ('a', 'chat_1', 'assistant', 'done', 'response a',
+             'deepseek', '  exact fixture  ', 1, 1, 1),
+            ('b', 'chat_1', 'assistant', 'done', 'response b',
+             'openai', 'other provider fixture', 2, 1, 1);
+        ",
+    )
+    .unwrap();
+
+    let replay = replay::replay_messages_from_conn(&conn, "chat_1").unwrap();
+    assert_eq!(replay[0]["reasoning_content"], "  exact fixture  ");
+    assert!(replay[1].get("reasoning_content").is_none());
+}
+
+#[test]
 fn replay_uses_internal_tool_call_ids_for_assistant_and_tool_messages() {
     let conn = Connection::open_in_memory().unwrap();
     create_tool_persistence_schema(&conn);

@@ -760,6 +760,7 @@ mod tests {
             arguments_json: Some(json!({ "path": "res://old.gd" }).to_string()),
             target_keys_json: None,
             tool_status: Some("done".to_string()),
+            deepseek_reasoning: None,
         }])
     }
 
@@ -778,6 +779,7 @@ mod tests {
             arguments_json: Some(json!({ "command": "cargo test" }).to_string()),
             target_keys_json: None,
             tool_status: Some(status.to_string()),
+            deepseek_reasoning: None,
         }])
     }
 
@@ -836,6 +838,7 @@ mod tests {
             arguments_json: Some(json!({ "command": "cargo test" }).to_string()),
             target_keys_json: None,
             tool_status: Some("done".to_string()),
+            deepseek_reasoning: None,
         }])];
         let protected = tail::protected_groups(&groups, 0);
         let mut plan = ReplayPlan::from_groups(groups);
@@ -892,6 +895,7 @@ mod tests {
             arguments_json: Some(json!({ "path": "res://current.gd" }).to_string()),
             target_keys_json: None,
             tool_status: Some("running".to_string()),
+            deepseek_reasoning: None,
         }])];
         let protected = tail::protected_groups(&groups, 0);
         let mut plan = ReplayPlan::from_groups(groups);

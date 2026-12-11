@@ -270,6 +270,7 @@ mod tests {
                 arguments_json: None,
                 target_keys_json: None,
                 tool_status: None,
+                deepseek_reasoning: None,
             }]),
             ReplayGroup::new(vec![ReplayRow {
                 id: "msg_tool".to_string(),
@@ -285,6 +286,7 @@ mod tests {
                 arguments_json: Some(json!({ "path": "res://main.gd" }).to_string()),
                 target_keys_json: Some(json!(["res://main.gd"]).to_string()),
                 tool_status: Some("done".to_string()),
+                deepseek_reasoning: None,
             }]),
         ];
 
@@ -329,6 +331,7 @@ mod tests {
                 arguments_json: None,
                 target_keys_json: None,
                 tool_status: None,
+                deepseek_reasoning: None,
             }]),
             ReplayGroup::new(vec![ReplayRow {
                 id: "msg_tool".to_string(),
@@ -344,6 +347,7 @@ mod tests {
                 arguments_json: Some(arguments_json),
                 target_keys_json: Some(json!(["res://Main.tscn"]).to_string()),
                 tool_status: Some("done".to_string()),
+                deepseek_reasoning: None,
             }]),
         ];
 
@@ -378,6 +382,7 @@ mod tests {
                 arguments_json: None,
                 target_keys_json: None,
                 tool_status: None,
+                deepseek_reasoning: None,
             }])],
             previous_summary_markdown: Some("old fact".to_string()),
             covered_start_message_id: "msg_1".to_string(),

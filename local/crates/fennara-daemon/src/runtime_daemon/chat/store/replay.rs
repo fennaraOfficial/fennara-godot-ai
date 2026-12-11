@@ -167,7 +167,8 @@ fn replay_rows_from_conn(
                raw_result_json,
                arguments_json,
                target_keys_json,
-               tool_status
+               tool_status,
+               deepseek_reasoning
              FROM (
                SELECT
                  m.id,
@@ -188,7 +189,9 @@ fn replay_rows_from_conn(
                  t.raw_result_json,
                  t.arguments_json,
                  t.target_keys_json,
-                 t.status AS tool_status
+                 t.status AS tool_status,
+                 CASE WHEN m.role = 'assistant' AND m.provider_id = 'deepseek'
+                      THEN m.reasoning_content END AS deepseek_reasoning
                FROM chat_messages m
                LEFT JOIN chat_tool_calls t ON t.id = m.tool_call_id
                LEFT JOIN chat_messages a ON a.id = t.assistant_message_id
@@ -237,7 +240,8 @@ fn summary_rows_from_conn(
            t.raw_result_json,
            t.arguments_json,
            t.target_keys_json,
-           t.status AS tool_status
+           t.status AS tool_status,
+           NULL AS deepseek_reasoning
          FROM chat_messages m
          LEFT JOIN chat_tool_calls t ON t.id = m.tool_call_id
          WHERE m.chat_id = ?1
@@ -274,6 +278,7 @@ fn query_replay_rows(
             arguments_json: row.get(10).map_err(to_store_error)?,
             target_keys_json: row.get(11).map_err(to_store_error)?,
             tool_status: row.get(12).map_err(to_store_error)?,
+            deepseek_reasoning: row.get(13).map_err(to_store_error)?,
         });
     }
     Ok(replay_rows)
@@ -330,6 +335,15 @@ fn replay_messages_for_row(planned: &PlannedReplayRow) -> Vec<Value> {
         }
     }
 
+    if planned.action == CompactionAction::KeepExact {
+        if let Some(reasoning) = row
+            .deepseek_reasoning
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            message["reasoning_content"] = json!(reasoning);
+        }
+    }
     let mut messages = vec![message];
     if planned.action == CompactionAction::KeepExact {
         messages.extend(replay_tool_followups(

@@ -656,6 +656,7 @@ impl StreamState {
 
     fn partial_completion(&self, finish_reason: FinishReason) -> ChatCompletion {
         ChatCompletion {
+            deepseek_reasoning: None,
             content: self.text_parts.join(""),
             tool_calls: self.tool_calls.clone(),
             finish_reason,
@@ -674,6 +675,7 @@ impl StreamState {
                 self.finish_reason.clone()
             };
         ChatCompletion {
+            deepseek_reasoning: None,
             content: self.text_parts.join(""),
             tool_calls: self.tool_calls.clone(),
             finish_reason,
@@ -1188,6 +1190,7 @@ fn record_stream_error(
 
 fn empty_completion(finish_reason: FinishReason) -> ChatCompletion {
     ChatCompletion {
+        deepseek_reasoning: None,
         content: String::new(),
         tool_calls: Vec::new(),
         finish_reason,

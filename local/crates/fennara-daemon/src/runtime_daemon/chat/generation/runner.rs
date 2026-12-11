@@ -756,6 +756,12 @@ where
             return send_error(sender, request_id, error.code(), &error.user_message()).await;
         }
 
+        let deepseek_reasoning = streamed.completion.deepseek_reasoning.as_deref();
+        let stored_reasoning = if model.starts_with("deepseek/") {
+            deepseek_reasoning
+        } else {
+            streamed.reasoning_content.as_deref()
+        };
         let tool_calls = streamed.completion.tool_calls;
         if tool_calls.is_empty() {
             let final_text = streamed.completion.content.clone();
@@ -770,7 +776,7 @@ where
             let stored_assistant = match store::finish_assistant_message(
                 &current_assistant.id,
                 &final_text,
-                streamed.reasoning_content.as_deref(),
+                stored_reasoning,
                 Some(&usage),
                 &model,
                 Some(&current_generation.id),
@@ -861,7 +867,7 @@ where
             &current_assistant.id,
             &tool_calls_value,
             &streamed.completion.content,
-            streamed.reasoning_content.as_deref(),
+            stored_reasoning,
             Some(&usage),
             &model,
             Some(&current_generation.id),
@@ -898,11 +904,11 @@ where
             }),
         );
         send_chat_updated(sender, request_id.clone(), &chat_id).await?;
-        provider_messages.push(json!({
-            "role": "assistant",
-            "content": streamed.completion.content,
-            "tool_calls": model_tool_calls
-        }));
+        provider_messages.push(assistant_tool_message(
+            &streamed.completion.content,
+            model_tool_calls,
+            deepseek_reasoning,
+        ));
 
         match tool_loop::run_tool_calls(
             sender,
@@ -1272,6 +1278,22 @@ fn generation_failure_user_message(
     )
 }
 
+fn assistant_tool_message(
+    content: &str,
+    tool_calls: Vec<Value>,
+    deepseek_reasoning: Option<&str>,
+) -> Value {
+    let mut message = json!({
+        "role": "assistant",
+        "content": content,
+        "tool_calls": tool_calls
+    });
+    if let Some(reasoning) = deepseek_reasoning {
+        message["reasoning_content"] = json!(reasoning);
+    }
+    message
+}
+
 fn replay_messages_for_budget(
     chat_id: &str,
     budgets: Option<context_compaction::SummaryBudgets>,
@@ -1446,8 +1468,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn deepseek_tool_continuation_preserves_reasoning_exactly() {
+        let calls = vec![json!({"id": "fixture-call"})];
+        let message = assistant_tool_message("", calls.clone(), Some("  fixture reasoning  "));
+        assert_eq!(message["tool_calls"], json!(calls));
+        assert_eq!(message["reasoning_content"], "  fixture reasoning  ");
+        assert!(
+            assistant_tool_message("", calls, None)
+                .get("reasoning_content")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn tool_calls_finish_without_valid_calls_is_harness_error() {
         let completion = providers::ChatCompletion {
+            deepseek_reasoning: None,
             content: String::new(),
             tool_calls: Vec::new(),
             finish_reason: providers::FinishReason::ToolCalls,
@@ -1463,6 +1499,7 @@ mod tests {
     #[test]
     fn malformed_observed_tool_call_is_harness_error() {
         let completion = providers::ChatCompletion {
+            deepseek_reasoning: None,
             content: String::new(),
             tool_calls: Vec::new(),
             finish_reason: providers::FinishReason::ToolCalls,
@@ -1487,6 +1524,7 @@ mod tests {
     #[test]
     fn valid_tool_call_does_not_trip_harness_error() {
         let completion = providers::ChatCompletion {
+            deepseek_reasoning: None,
             content: String::new(),
             tool_calls: vec![json!({
                 "id": "call_1",
