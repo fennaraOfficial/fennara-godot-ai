@@ -537,6 +537,31 @@ fn deepseek_reasoning_budget_selects_old_turns_without_summarizing_reasoning() {
 }
 
 #[test]
+fn deepseek_summary_budget_ignores_cancelled_assistant_reasoning() {
+    let conn = deepseek_reasoning_budget_fixture();
+    conn.execute(
+        "UPDATE chat_messages SET status = 'cancelled' WHERE id = 'assistant_1'",
+        [],
+    )
+    .unwrap();
+
+    let all = replay::raw_summary_groups_from_conn(&conn, "chat_budget").unwrap();
+    let limited =
+        replay::raw_summary_groups_before_sequence_from_conn(&conn, "chat_budget", 5).unwrap();
+    for groups in [&all, &limited] {
+        let mut rows = groups.iter().flat_map(|group| &group.rows);
+        let cancelled = rows.find(|row| row.id == "assistant_1").unwrap();
+        assert!(cancelled.deepseek_reasoning.is_none());
+    }
+    let candidate = context_compaction::select_next_summary_candidate(&all, &[], 12_000, true)
+        .expect("the two replayable reasoning entries still exceed the tail budget");
+    assert_eq!(candidate.covered_end_sequence, 2);
+    assert!(
+        context_compaction::select_next_summary_candidate(&limited, &[], 12_000, true).is_none()
+    );
+}
+
+#[test]
 fn deepseek_reasoning_is_preserved_only_for_matching_exact_assistant_rows() {
     let conn = Connection::open_in_memory().unwrap();
     create_tool_persistence_schema(&conn);

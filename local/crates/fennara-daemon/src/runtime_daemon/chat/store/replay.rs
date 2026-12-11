@@ -247,6 +247,7 @@ fn summary_rows_from_conn(
            t.target_keys_json,
            t.status AS tool_status,
            CASE WHEN m.role = 'assistant' AND m.provider_id = 'deepseek'
+                     AND m.status = 'done'
                 THEN length(CAST(m.reasoning_content AS BLOB)) END AS deepseek_reasoning
          FROM chat_messages m
          LEFT JOIN chat_tool_calls t ON t.id = m.tool_call_id
