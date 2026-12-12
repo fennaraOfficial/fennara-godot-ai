@@ -617,6 +617,7 @@ where
                             if overflow_retry_fits(
                                 retried_estimate,
                                 budgets.provider_usable_input_tokens,
+                                budgets.usable_input_limit_known,
                             ) {
                                 provider_messages = retried;
                                 recovery_span.finish(
@@ -1356,10 +1357,15 @@ fn provider_messages_with_current_turn(
     messages
 }
 
-/// Whether a retried transcript is worth sending: an estimate that still exceeds the model's usable
-/// input budget means the retry would overflow again, so the caller reports the overflow instead.
-fn overflow_retry_fits(estimated_input_tokens: Option<u32>, usable_input_tokens: usize) -> bool {
-    !estimated_input_tokens.is_some_and(|tokens| tokens as usize > usable_input_tokens)
+/// Whether a retried transcript is worth sending: only a known limit can prove it cannot fit, so
+/// an unknown-limit fallback sends the retry the provider may still accept.
+fn overflow_retry_fits(
+    estimated_input_tokens: Option<u32>,
+    usable_input_tokens: usize,
+    limit_known: bool,
+) -> bool {
+    !limit_known
+        || !estimated_input_tokens.is_some_and(|tokens| tokens as usize > usable_input_tokens)
 }
 
 fn replay_messages_for_budget(
@@ -1600,9 +1606,11 @@ mod tests {
 
     #[test]
     fn overflow_retry_is_skipped_when_the_turn_still_exceeds_the_budget() {
-        assert!(overflow_retry_fits(Some(100), 100));
-        assert!(overflow_retry_fits(None, 100));
-        assert!(!overflow_retry_fits(Some(101), 100));
+        assert!(overflow_retry_fits(Some(100), 100, true));
+        assert!(overflow_retry_fits(None, 100, true));
+        assert!(!overflow_retry_fits(Some(101), 100, true));
+        // An unknown model limit is a compaction fallback, not a real cap: let the provider decide.
+        assert!(overflow_retry_fits(Some(101), 100, false));
     }
 
     #[test]

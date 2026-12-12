@@ -15,6 +15,9 @@ pub(crate) const SUMMARY_REPLAY_BUDGET_MAX: usize = 64_000;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SummaryBudgets {
     pub(crate) provider_usable_input_tokens: usize,
+    /// False when the model's real limit is unknown and the budget is a compaction fallback: size
+    /// decisions may use it, but only a known limit can prove a retried request cannot fit.
+    pub(crate) usable_input_limit_known: bool,
     pub(crate) raw_context_tokens: usize,
     pub(crate) compaction_working_budget: usize,
     pub(crate) summary_trigger_tokens: usize,
@@ -51,6 +54,7 @@ impl SummaryBudgets {
 
         Self {
             provider_usable_input_tokens,
+            usable_input_limit_known: true,
             raw_context_tokens,
             compaction_working_budget,
             summary_trigger_tokens,
@@ -67,17 +71,21 @@ impl SummaryBudgets {
     }
 
     pub(crate) fn for_unknown_context() -> Self {
-        Self::from_model_context(
+        let mut budgets = Self::from_model_context(
             UNKNOWN_CONTEXT_FALLBACK_TOKENS,
             Some(UNKNOWN_CONTEXT_FALLBACK_TOKENS),
-        )
+        );
+        budgets.usable_input_limit_known = false;
+        budgets
     }
 
     pub(crate) fn for_unknown_local_context() -> Self {
-        Self::from_model_context(
+        let mut budgets = Self::from_model_context(
             UNKNOWN_LOCAL_CONTEXT_FALLBACK_TOKENS,
             Some(UNKNOWN_LOCAL_CONTEXT_FALLBACK_TOKENS),
-        )
+        );
+        budgets.usable_input_limit_known = false;
+        budgets
     }
 
     pub(crate) fn unknown_context_fallback_tokens() -> u32 {
