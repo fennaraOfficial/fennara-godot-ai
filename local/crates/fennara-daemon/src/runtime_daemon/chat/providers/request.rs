@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::error::LlmError;
 use super::resolver;
-use super::types::{ChatRequest, ProviderSettings, ResolvedModel};
+use super::types::{ChatRequest, ProviderId, ProviderSettings, ResolvedModel};
 
 #[derive(Clone, Debug)]
 pub(crate) struct LlmRequest {
@@ -27,11 +27,49 @@ impl LlmRequest {
             model.request.generation.max_output_tokens = request.max_output_tokens;
         }
         Ok(Self {
+            messages: messages_for_provider(
+                &request.messages,
+                model_is_deepseek(&model),
+                !request.tools.is_empty() && model.model.capabilities.tools,
+            ),
             model,
-            messages: request.messages.clone(),
             tools: request.tools.clone(),
             timeout: settings.request_timeout,
         })
+    }
+}
+
+fn model_is_deepseek(model: &ResolvedModel) -> bool {
+    model.provider.id.as_str() == ProviderId::DEEPSEEK
+}
+
+fn messages_for_provider(messages: &[Value], is_deepseek: bool, has_tools: bool) -> Vec<Value> {
+    let mut messages = messages.to_vec();
+    if !(is_deepseek && has_tools) {
+        for message in &mut messages {
+            if let Some(object) = message.as_object_mut() {
+                object.remove("reasoning_content");
+            }
+        }
+    }
+    messages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deepseek_reasoning_does_not_cross_providers_or_tool_free_requests() {
+        let messages = vec![json!({
+            "role": "assistant", "content": "ok", "reasoning_content": "  wire fixture  "
+        })];
+        assert_eq!(messages_for_provider(&messages, true, true), messages);
+        for (is_deepseek, has_tools) in [(false, true), (true, false), (false, false)] {
+            let request = messages_for_provider(&messages, is_deepseek, has_tools);
+            assert!(request[0].get("reasoning_content").is_none());
+            assert_eq!(request[0]["content"], "ok");
+        }
     }
 }
 

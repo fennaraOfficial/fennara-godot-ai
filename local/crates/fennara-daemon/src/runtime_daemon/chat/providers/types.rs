@@ -340,6 +340,7 @@ pub(crate) enum StreamItem {
 #[derive(Clone, Debug)]
 pub(crate) struct ChatCompletion {
     pub(crate) content: String,
+    pub(crate) deepseek_reasoning: Option<String>,
     pub(crate) tool_calls: Vec<Value>,
     pub(crate) finish_reason: super::stream::FinishReason,
     pub(crate) tool_call_observation: ToolCallObservation,

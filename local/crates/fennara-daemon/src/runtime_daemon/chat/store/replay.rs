@@ -1,11 +1,11 @@
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::ValueRef};
 use serde_json::{Value, json};
 
 use super::super::{
     context,
     context_compaction::{
-        self, CompactionAction, PlaceholderRenderer, PlannedReplayGroup, PlannedReplayRow,
-        ReplayGroup, ReplayPlan, ReplayRow,
+        self, CompactionAction, DeepSeekReplayReasoning, PlaceholderRenderer, PlannedReplayGroup,
+        PlannedReplayRow, ReplayGroup, ReplayPlan, ReplayRow,
     },
     images::{self, ImagePlaceholder},
     schema::to_store_error,
@@ -36,12 +36,13 @@ pub(super) fn replay_messages_with_summary_and_exact_tail_budget_from_conn(
     chat_id: &str,
     summary_replay_budget_tokens: usize,
     exact_tail_budget_tokens: usize,
+    count_deepseek_reasoning: bool,
 ) -> Result<Vec<Value>, String> {
     replay_messages_with_budgets_from_conn(
         conn,
         chat_id,
         Some(summary_replay_budget_tokens),
-        Some(exact_tail_budget_tokens),
+        Some((exact_tail_budget_tokens, count_deepseek_reasoning)),
     )
 }
 
@@ -49,13 +50,13 @@ fn replay_messages_with_budgets_from_conn(
     conn: &Connection,
     chat_id: &str,
     summary_replay_budget_tokens: Option<usize>,
-    exact_tail_budget_tokens: Option<usize>,
+    exact_tail_budget: Option<(usize, bool)>,
 ) -> Result<Vec<Value>, String> {
     replay_messages_with_budgets_before_sequence_from_conn(
         conn,
         chat_id,
         summary_replay_budget_tokens,
-        exact_tail_budget_tokens,
+        exact_tail_budget,
         None,
     )
 }
@@ -66,12 +67,13 @@ pub(super) fn replay_messages_with_summary_and_exact_tail_budget_before_sequence
     summary_replay_budget_tokens: usize,
     exact_tail_budget_tokens: usize,
     before_sequence: i64,
+    count_deepseek_reasoning: bool,
 ) -> Result<Vec<Value>, String> {
     replay_messages_with_budgets_before_sequence_from_conn(
         conn,
         chat_id,
         Some(summary_replay_budget_tokens),
-        Some(exact_tail_budget_tokens),
+        Some((exact_tail_budget_tokens, count_deepseek_reasoning)),
         Some(before_sequence),
     )
 }
@@ -80,7 +82,7 @@ fn replay_messages_with_budgets_before_sequence_from_conn(
     conn: &Connection,
     chat_id: &str,
     summary_replay_budget_tokens: Option<usize>,
-    exact_tail_budget_tokens: Option<usize>,
+    exact_tail_budget: Option<(usize, bool)>,
     before_sequence: Option<i64>,
 ) -> Result<Vec<Value>, String> {
     let mut replay_groups =
@@ -96,9 +98,12 @@ fn replay_messages_with_budgets_before_sequence_from_conn(
             summary_replay_budget_tokens,
         );
     }
-    if let Some(exact_tail_budget_tokens) = exact_tail_budget_tokens {
-        replay_groups =
-            context_compaction::apply_exact_tail_replay(replay_groups, exact_tail_budget_tokens);
+    if let Some((tokens, count_deepseek_reasoning)) = exact_tail_budget {
+        replay_groups = context_compaction::apply_exact_tail_replay(
+            replay_groups,
+            tokens,
+            count_deepseek_reasoning,
+        );
     }
     let replay_plan = context_compaction::plan_replay(replay_groups);
     Ok(render_replay_plan(replay_plan))
@@ -167,7 +172,8 @@ fn replay_rows_from_conn(
                raw_result_json,
                arguments_json,
                target_keys_json,
-               tool_status
+               tool_status,
+               deepseek_reasoning
              FROM (
                SELECT
                  m.id,
@@ -188,7 +194,9 @@ fn replay_rows_from_conn(
                  t.raw_result_json,
                  t.arguments_json,
                  t.target_keys_json,
-                 t.status AS tool_status
+                 t.status AS tool_status,
+                 CASE WHEN m.role = 'assistant' AND m.provider_id = 'deepseek'
+                      THEN m.reasoning_content END AS deepseek_reasoning
                FROM chat_messages m
                LEFT JOIN chat_tool_calls t ON t.id = m.tool_call_id
                LEFT JOIN chat_messages a ON a.id = t.assistant_message_id
@@ -237,7 +245,10 @@ fn summary_rows_from_conn(
            t.raw_result_json,
            t.arguments_json,
            t.target_keys_json,
-           t.status AS tool_status
+           t.status AS tool_status,
+           CASE WHEN m.role = 'assistant' AND m.provider_id = 'deepseek'
+                     AND m.status = 'done'
+                THEN length(CAST(m.reasoning_content AS BLOB)) END AS deepseek_reasoning
          FROM chat_messages m
          LEFT JOIN chat_tool_calls t ON t.id = m.tool_call_id
          WHERE m.chat_id = ?1
@@ -274,6 +285,16 @@ fn query_replay_rows(
             arguments_json: row.get(10).map_err(to_store_error)?,
             target_keys_json: row.get(11).map_err(to_store_error)?,
             tool_status: row.get(12).map_err(to_store_error)?,
+            // Summary rows return only a byte count, not the reasoning text.
+            deepseek_reasoning: match row.get_ref(13).map_err(to_store_error)? {
+                ValueRef::Integer(bytes) => Some(DeepSeekReplayReasoning::ByteCount(
+                    usize::try_from(bytes).unwrap_or_default(),
+                )),
+                _ => row
+                    .get::<_, Option<String>>(13)
+                    .map_err(to_store_error)?
+                    .map(DeepSeekReplayReasoning::Exact),
+            },
         });
     }
     Ok(replay_rows)
@@ -330,6 +351,16 @@ fn replay_messages_for_row(planned: &PlannedReplayRow) -> Vec<Value> {
         }
     }
 
+    if planned.action == CompactionAction::KeepExact {
+        if let Some(reasoning) = row
+            .deepseek_reasoning
+            .as_ref()
+            .and_then(DeepSeekReplayReasoning::text)
+            .filter(|value| !value.is_empty())
+        {
+            message["reasoning_content"] = json!(reasoning);
+        }
+    }
     let mut messages = vec![message];
     if planned.action == CompactionAction::KeepExact {
         messages.extend(replay_tool_followups(

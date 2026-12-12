@@ -486,6 +486,9 @@ where
     let mut current_generation = assistant_generation;
     let mut overflow_retry_used = false;
     let mut overflow_recovery_retry_sent = false;
+    // This turn's completed assistant/tool exchanges, kept apart from the replay so the overflow
+    // retry can replace older history without dropping work already recorded and shown.
+    let mut turn_messages: Vec<Value> = Vec::new();
 
     let (final_usage, final_text, stored_assistant) = loop {
         let streamed = stream_one_assistant(
@@ -595,18 +598,48 @@ where
                             &trace,
                         ) {
                             replay_messages = messages;
-                            provider_messages = build_provider_messages(
+                            // The bounded replay holds only history older than this turn: reattach
+                            // the completed tool calls and results instead of restarting from the
+                            // original prompt and losing them.
+                            let retried = provider_messages_with_current_turn(
                                 &replay_messages,
                                 &model_message,
                                 &user_images,
                                 &prompt_context,
+                                &turn_messages,
                             );
-                            recovery_span.finish(
-                                "retrying",
-                                json!({ "replay_message_count": replay_messages.len() }),
+                            let retried_estimate = estimate_provider_input_tokens(
+                                &provider_settings,
+                                &model,
+                                &reasoning_effort,
+                                &retried,
                             );
-                            overflow_recovery_retry_sent = true;
-                            continue;
+                            if overflow_retry_fits(
+                                retried_estimate,
+                                budgets.provider_usable_input_tokens,
+                                budgets.usable_input_limit_known,
+                            ) {
+                                provider_messages = retried;
+                                recovery_span.finish(
+                                    "retrying",
+                                    json!({
+                                        "replay_message_count": replay_messages.len(),
+                                        "current_turn_message_count": turn_messages.len()
+                                    }),
+                                );
+                                overflow_recovery_retry_sent = true;
+                                continue;
+                            }
+                            trace.event_status(
+                                "context.overflow_recovery.summary",
+                                "skipped",
+                                json!({
+                                    "reason": "current_turn_over_budget",
+                                    "estimated_input_tokens": retried_estimate,
+                                    "provider_usable_input_tokens": budgets.provider_usable_input_tokens,
+                                    "current_turn_message_count": turn_messages.len()
+                                }),
+                            );
                         }
                     } else {
                         trace.event_status(
@@ -756,6 +789,12 @@ where
             return send_error(sender, request_id, error.code(), &error.user_message()).await;
         }
 
+        let deepseek_reasoning = streamed.completion.deepseek_reasoning.as_deref();
+        let stored_reasoning = if is_deepseek_model(&model) {
+            deepseek_reasoning
+        } else {
+            streamed.reasoning_content.as_deref()
+        };
         let tool_calls = streamed.completion.tool_calls;
         if tool_calls.is_empty() {
             let final_text = streamed.completion.content.clone();
@@ -770,7 +809,7 @@ where
             let stored_assistant = match store::finish_assistant_message(
                 &current_assistant.id,
                 &final_text,
-                streamed.reasoning_content.as_deref(),
+                stored_reasoning,
                 Some(&usage),
                 &model,
                 Some(&current_generation.id),
@@ -861,7 +900,7 @@ where
             &current_assistant.id,
             &tool_calls_value,
             &streamed.completion.content,
-            streamed.reasoning_content.as_deref(),
+            stored_reasoning,
             Some(&usage),
             &model,
             Some(&current_generation.id),
@@ -898,11 +937,13 @@ where
             }),
         );
         send_chat_updated(sender, request_id.clone(), &chat_id).await?;
-        provider_messages.push(json!({
-            "role": "assistant",
-            "content": streamed.completion.content,
-            "tool_calls": model_tool_calls
-        }));
+        let assistant_tool_entry = assistant_tool_message(
+            &streamed.completion.content,
+            model_tool_calls,
+            deepseek_reasoning,
+        );
+        provider_messages.push(assistant_tool_entry.clone());
+        turn_messages.push(assistant_tool_entry);
 
         match tool_loop::run_tool_calls(
             sender,
@@ -924,7 +965,8 @@ where
             ToolLoopResult::Completed {
                 provider_messages: tool_messages,
             } => {
-                provider_messages.extend(tool_messages);
+                provider_messages.extend(tool_messages.iter().cloned());
+                turn_messages.extend(tool_messages);
             }
             ToolLoopResult::Stopped => return Ok(()),
         }
@@ -1138,47 +1180,57 @@ fn summary_budgets_for_model(
     reasoning_effort: &str,
     trace: &trace::TraceRecorder,
 ) -> Option<context_compaction::SummaryBudgets> {
-    match providers::model_context_estimate(provider_settings, model, reasoning_effort) {
-        Ok(estimate) => {
-            if let Some(usable) = estimate.usable_input_tokens {
-                Some(
-                    context_compaction::SummaryBudgets::from_model_context(
-                        usable,
-                        estimate.raw_context_tokens,
+    let budgets =
+        match providers::model_context_estimate(provider_settings, model, reasoning_effort) {
+            Ok(estimate) => {
+                if let Some(usable) = estimate.usable_input_tokens {
+                    Some(
+                        context_compaction::SummaryBudgets::from_model_context(
+                            usable,
+                            estimate.raw_context_tokens,
+                        )
+                        .with_model_output_limit(estimate.max_output_tokens),
                     )
-                    .with_model_output_limit(estimate.max_output_tokens),
-                )
-            } else {
-                let local_unknown_context = is_unknown_local_context_model(model);
-                let fallback_context_tokens = if local_unknown_context {
-                    context_compaction::SummaryBudgets::unknown_local_context_fallback_tokens()
                 } else {
-                    context_compaction::SummaryBudgets::unknown_context_fallback_tokens()
-                };
-                trace.warn(
-                    "context.summary.unknown_model_limit",
-                    "fallback",
-                    json!({
-                        "fallback_context_tokens": fallback_context_tokens,
-                        "local_unknown_context": local_unknown_context
-                    }),
-                );
-                Some(if local_unknown_context {
-                    context_compaction::SummaryBudgets::for_unknown_local_context()
-                } else {
-                    context_compaction::SummaryBudgets::for_unknown_context()
-                })
+                    let local_unknown_context = is_unknown_local_context_model(model);
+                    let fallback_context_tokens = if local_unknown_context {
+                        context_compaction::SummaryBudgets::unknown_local_context_fallback_tokens()
+                    } else {
+                        context_compaction::SummaryBudgets::unknown_context_fallback_tokens()
+                    };
+                    trace.warn(
+                        "context.summary.unknown_model_limit",
+                        "fallback",
+                        json!({
+                            "fallback_context_tokens": fallback_context_tokens,
+                            "local_unknown_context": local_unknown_context
+                        }),
+                    );
+                    Some(if local_unknown_context {
+                        context_compaction::SummaryBudgets::for_unknown_local_context()
+                    } else {
+                        context_compaction::SummaryBudgets::for_unknown_context()
+                    })
+                }
             }
-        }
-        Err(error) => {
-            trace.warn(
-                "context.summary.budget_unavailable",
-                "skipped",
-                json!({ "error_code": error.code(), "message": error.user_message() }),
-            );
-            None
-        }
-    }
+            Err(error) => {
+                trace.warn(
+                    "context.summary.budget_unavailable",
+                    "skipped",
+                    json!({ "error_code": error.code(), "message": error.user_message() }),
+                );
+                None
+            }
+        };
+    budgets.map(|mut budgets| {
+        budgets.count_deepseek_reasoning = is_deepseek_model(model);
+        budgets
+    })
+}
+
+fn is_deepseek_model(model: &str) -> bool {
+    providers::ModelRef::parse(model)
+        .is_ok_and(|reference| reference.provider.as_str() == providers::ProviderId::DEEPSEEK)
 }
 
 fn is_unknown_local_context_model(model: &str) -> bool {
@@ -1228,12 +1280,14 @@ fn bounded_replay_after_summary_failure_before_sequence_optional(
             budgets.summary_replay_budget_tokens,
             budgets.tail_budget_tokens,
             before_sequence,
+            budgets.count_deepseek_reasoning,
         )
     } else {
         store::replay_messages_with_summary_and_exact_tail_budget(
             chat_id,
             budgets.summary_replay_budget_tokens,
             budgets.tail_budget_tokens,
+            budgets.count_deepseek_reasoning,
         )
     };
     match replay {
@@ -1270,6 +1324,48 @@ fn generation_failure_user_message(
         "The recent conversation is still larger than the selected model's context window after Fennara summarized older history and retried. Use a model with a larger context length, reduce the current message/context snippets/images, or split/clear the recent output.",
         error.user_message()
     )
+}
+
+fn assistant_tool_message(
+    content: &str,
+    tool_calls: Vec<Value>,
+    deepseek_reasoning: Option<&str>,
+) -> Value {
+    let mut message = json!({
+        "role": "assistant",
+        "content": content,
+        "tool_calls": tool_calls
+    });
+    if let Some(reasoning) = deepseek_reasoning {
+        message["reasoning_content"] = json!(reasoning);
+    }
+    message
+}
+
+/// The retried transcript after replacing older history: the bounded replay plus the original user
+/// message, with this turn's completed assistant tool calls and tool results reattached.
+fn provider_messages_with_current_turn(
+    replay_messages: &[Value],
+    model_message: &str,
+    user_images: &[images::ChatImage],
+    prompt_context: &prompt::PromptRuntimeContext,
+    turn_messages: &[Value],
+) -> Vec<Value> {
+    let mut messages =
+        build_provider_messages(replay_messages, model_message, user_images, prompt_context);
+    messages.extend_from_slice(turn_messages);
+    messages
+}
+
+/// Whether a retried transcript is worth sending: only a known limit can prove it cannot fit, so
+/// an unknown-limit fallback sends the retry the provider may still accept.
+fn overflow_retry_fits(
+    estimated_input_tokens: Option<u32>,
+    usable_input_tokens: usize,
+    limit_known: bool,
+) -> bool {
+    !limit_known
+        || !estimated_input_tokens.is_some_and(|tokens| tokens as usize > usable_input_tokens)
 }
 
 fn replay_messages_for_budget(
@@ -1340,9 +1436,14 @@ async fn try_create_context_summary(
             chat_id,
             budgets.tail_budget_tokens,
             before_sequence,
+            budgets.count_deepseek_reasoning,
         )?
     } else {
-        store::context_summary_candidate(chat_id, budgets.tail_budget_tokens)?
+        store::context_summary_candidate(
+            chat_id,
+            budgets.tail_budget_tokens,
+            budgets.count_deepseek_reasoning,
+        )?
     };
     let Some(candidate) = candidate else {
         return Ok(None);
@@ -1446,8 +1547,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn deepseek_reasoning_budget_selects_the_parsed_provider() {
+        assert!(is_deepseek_model("DeepSeek/deepseek-reasoner"));
+        assert!(!is_deepseek_model("openrouter/deepseek/deepseek-reasoner"));
+        assert!(!is_deepseek_model("deepseek/"));
+    }
+
+    #[test]
+    fn deepseek_tool_continuation_preserves_reasoning_exactly() {
+        let calls = vec![json!({"id": "fixture-call"})];
+        let message = assistant_tool_message("", calls.clone(), Some("  fixture reasoning  "));
+        assert_eq!(message["tool_calls"], json!(calls));
+        assert_eq!(message["reasoning_content"], "  fixture reasoning  ");
+        assert!(
+            assistant_tool_message("", calls, None)
+                .get("reasoning_content")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn overflow_retry_keeps_this_turns_completed_tool_work() {
+        let scope = store::ProjectScope {
+            project_path: None,
+            project_name: None,
+        };
+        let prompt_context = prompt::PromptRuntimeContext::from_turn(
+            crate::runtime_daemon::permissions::ApprovalMode::default(),
+            &scope,
+            None,
+        );
+        let replay = vec![json!({ "role": "user", "content": "older history" })];
+        let turn = vec![
+            assistant_tool_message("", vec![json!({"id": "call_1"})], None),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "read_file result"
+            }),
+        ];
+
+        let messages = provider_messages_with_current_turn(
+            &replay,
+            "current question",
+            &[],
+            &prompt_context,
+            &turn,
+        );
+
+        assert_eq!(messages[messages.len() - 2], turn[0]);
+        assert_eq!(messages[messages.len() - 1], turn[1]);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message["content"] == "current question")
+        );
+    }
+
+    #[test]
+    fn overflow_retry_is_skipped_when_the_turn_still_exceeds_the_budget() {
+        assert!(overflow_retry_fits(Some(100), 100, true));
+        assert!(overflow_retry_fits(None, 100, true));
+        assert!(!overflow_retry_fits(Some(101), 100, true));
+        // An unknown model limit is a compaction fallback, not a real cap: let the provider decide.
+        assert!(overflow_retry_fits(Some(101), 100, false));
+    }
+
+    #[test]
     fn tool_calls_finish_without_valid_calls_is_harness_error() {
         let completion = providers::ChatCompletion {
+            deepseek_reasoning: None,
             content: String::new(),
             tool_calls: Vec::new(),
             finish_reason: providers::FinishReason::ToolCalls,
@@ -1463,6 +1632,7 @@ mod tests {
     #[test]
     fn malformed_observed_tool_call_is_harness_error() {
         let completion = providers::ChatCompletion {
+            deepseek_reasoning: None,
             content: String::new(),
             tool_calls: Vec::new(),
             finish_reason: providers::FinishReason::ToolCalls,
@@ -1487,6 +1657,7 @@ mod tests {
     #[test]
     fn valid_tool_call_does_not_trip_harness_error() {
         let completion = providers::ChatCompletion {
+            deepseek_reasoning: None,
             content: String::new(),
             tool_calls: vec![json!({
                 "id": "call_1",

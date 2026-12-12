@@ -25,6 +25,6 @@ pub(crate) use summary_store::{
     InsertContextSummary, insert_context_summary_on_connection, load_context_summaries_from_conn,
 };
 pub(crate) use types::{
-    CompactionAction, ContextSummaryChunk, PlannedReplayGroup, PlannedReplayRow, ReplayGroup,
-    ReplayPlan, ReplayRow,
+    CompactionAction, ContextSummaryChunk, DeepSeekReplayReasoning, PlannedReplayGroup,
+    PlannedReplayRow, ReplayGroup, ReplayPlan, ReplayRow,
 };

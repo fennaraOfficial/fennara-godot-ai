@@ -795,6 +795,7 @@ pub(crate) fn replay_messages_with_summary_and_exact_tail_budget(
     chat_id: &str,
     summary_replay_budget_tokens: usize,
     exact_tail_budget_tokens: usize,
+    count_deepseek_reasoning: bool,
 ) -> Result<Vec<Value>, String> {
     let conn = connection()?;
     replay::replay_messages_with_summary_and_exact_tail_budget_from_conn(
@@ -802,6 +803,7 @@ pub(crate) fn replay_messages_with_summary_and_exact_tail_budget(
         chat_id,
         summary_replay_budget_tokens,
         exact_tail_budget_tokens,
+        count_deepseek_reasoning,
     )
 }
 
@@ -810,6 +812,7 @@ pub(crate) fn replay_messages_with_summary_and_exact_tail_budget_before_sequence
     summary_replay_budget_tokens: usize,
     exact_tail_budget_tokens: usize,
     before_sequence: i64,
+    count_deepseek_reasoning: bool,
 ) -> Result<Vec<Value>, String> {
     let conn = connection()?;
     replay::replay_messages_with_summary_and_exact_tail_budget_before_sequence_from_conn(
@@ -818,12 +821,14 @@ pub(crate) fn replay_messages_with_summary_and_exact_tail_budget_before_sequence
         summary_replay_budget_tokens,
         exact_tail_budget_tokens,
         before_sequence,
+        count_deepseek_reasoning,
     )
 }
 
 pub(crate) fn context_summary_candidate(
     chat_id: &str,
     tail_budget_tokens: usize,
+    count_deepseek_reasoning: bool,
 ) -> Result<Option<SummaryCandidate>, String> {
     let conn = connection()?;
     let groups = replay::raw_summary_groups_from_conn(&conn, chat_id)?;
@@ -832,6 +837,7 @@ pub(crate) fn context_summary_candidate(
         &groups,
         &summaries,
         tail_budget_tokens,
+        count_deepseek_reasoning,
     ))
 }
 
@@ -839,6 +845,7 @@ pub(crate) fn context_summary_candidate_before_sequence(
     chat_id: &str,
     tail_budget_tokens: usize,
     before_sequence: i64,
+    count_deepseek_reasoning: bool,
 ) -> Result<Option<SummaryCandidate>, String> {
     let conn = connection()?;
     let groups =
@@ -849,6 +856,7 @@ pub(crate) fn context_summary_candidate_before_sequence(
         &groups,
         &summaries,
         tail_budget_tokens,
+        count_deepseek_reasoning,
     ))
 }
 

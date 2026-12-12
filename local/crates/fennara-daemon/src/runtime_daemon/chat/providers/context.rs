@@ -87,6 +87,11 @@ fn estimate_message_tokens(message: &Value) -> usize {
         .get("content")
         .map(estimate_content_tokens)
         .unwrap_or_default();
+    let reasoning_tokens = object
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .map(text_tokens)
+        .unwrap_or_default();
     let tool_calls_tokens = object
         .get("tool_calls")
         .map(estimate_value_text_tokens)
@@ -105,6 +110,7 @@ fn estimate_message_tokens(message: &Value) -> usize {
     MESSAGE_STRUCTURAL_TOKEN_ESTIMATE
         + role_tokens
         + content_tokens
+        + reasoning_tokens
         + tool_calls_tokens
         + tool_call_id_tokens
         + name_tokens

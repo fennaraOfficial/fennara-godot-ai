@@ -15,6 +15,29 @@ pub(crate) struct ReplayRow {
     pub(crate) arguments_json: Option<String>,
     pub(crate) target_keys_json: Option<String>,
     pub(crate) tool_status: Option<String>,
+    pub(crate) deepseek_reasoning: Option<DeepSeekReplayReasoning>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum DeepSeekReplayReasoning {
+    Exact(String),
+    ByteCount(usize),
+}
+
+impl DeepSeekReplayReasoning {
+    pub(crate) fn byte_len(&self) -> usize {
+        match self {
+            Self::Exact(text) => text.len(),
+            Self::ByteCount(len) => *len,
+        }
+    }
+
+    pub(crate) fn text(&self) -> Option<&str> {
+        match self {
+            Self::Exact(text) => Some(text),
+            Self::ByteCount(_) => None,
+        }
+    }
 }
 
 impl ReplayRow {

@@ -468,6 +468,125 @@ fn internal_tool_call_ids_allow_same_provider_id_across_generations() {
     assert_eq!(count, 2);
 }
 
+fn deepseek_reasoning_budget_fixture() -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    create_tool_persistence_schema(&conn);
+    conn.execute(
+        "INSERT INTO chats (id,title,model,reasoning_effort,created_at_ms,updated_at_ms)
+         VALUES ('chat_budget','Chat','deepseek/deepseek-reasoner','medium',1,1)",
+        [],
+    )
+    .unwrap();
+    let fixture_reasoning = "SYNTHETIC_REASONING_MUST_NOT_REACH_SUMMARY ".repeat(625);
+    for turn in 0..3 {
+        let user = turn * 2 + 1;
+        conn.execute(
+            "INSERT INTO chat_messages (id,chat_id,role,status,content,sequence,created_at_ms,updated_at_ms)
+             VALUES (?1,'chat_budget','user','done','hi',?2,1,1)",
+            params![format!("user_{turn}"), user],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_messages
+             (id,chat_id,role,status,content,provider_id,reasoning_content,sequence,created_at_ms,updated_at_ms)
+             VALUES (?1,'chat_budget','assistant','done','ok','deepseek',?2,?3,1,1)",
+            params![format!("assistant_{turn}"), fixture_reasoning, user + 1],
+        )
+        .unwrap();
+    }
+    conn
+}
+
+#[test]
+fn deepseek_reasoning_budget_limits_exact_tail() {
+    let conn = deepseek_reasoning_budget_fixture();
+    let replay = replay::replay_messages_with_summary_and_exact_tail_budget_from_conn(
+        &conn,
+        "chat_budget",
+        16_000,
+        12_000,
+        true,
+    )
+    .unwrap();
+    assert_eq!(replay.len(), 2);
+    assert!(replay[1].get("reasoning_content").is_some());
+    let other_provider = replay::replay_messages_with_summary_and_exact_tail_budget_from_conn(
+        &conn,
+        "chat_budget",
+        16_000,
+        12_000,
+        false,
+    )
+    .unwrap();
+    assert_eq!(other_provider.len(), 6);
+}
+
+#[test]
+fn deepseek_reasoning_budget_selects_old_turns_without_summarizing_reasoning() {
+    let conn = deepseek_reasoning_budget_fixture();
+    let groups = replay::raw_summary_groups_from_conn(&conn, "chat_budget").unwrap();
+    let candidate = context_compaction::select_next_summary_candidate(&groups, &[], 12_000, true)
+        .expect("reasoning-heavy history should trigger a summary candidate");
+    assert_eq!(candidate.covered_end_sequence, 4);
+    let prompt = context_compaction::build_summary_messages(&candidate);
+    assert!(
+        !serde_json::to_string(&prompt)
+            .unwrap()
+            .contains("SYNTHETIC_REASONING_MUST_NOT_REACH_SUMMARY")
+    );
+}
+
+#[test]
+fn deepseek_summary_budget_ignores_cancelled_assistant_reasoning() {
+    let conn = deepseek_reasoning_budget_fixture();
+    conn.execute(
+        "UPDATE chat_messages SET status = 'cancelled' WHERE id = 'assistant_1'",
+        [],
+    )
+    .unwrap();
+
+    let all = replay::raw_summary_groups_from_conn(&conn, "chat_budget").unwrap();
+    let limited =
+        replay::raw_summary_groups_before_sequence_from_conn(&conn, "chat_budget", 5).unwrap();
+    for groups in [&all, &limited] {
+        let mut rows = groups.iter().flat_map(|group| &group.rows);
+        let cancelled = rows.find(|row| row.id == "assistant_1").unwrap();
+        assert!(cancelled.deepseek_reasoning.is_none());
+    }
+    let candidate = context_compaction::select_next_summary_candidate(&all, &[], 12_000, true)
+        .expect("the two replayable reasoning entries still exceed the tail budget");
+    assert_eq!(candidate.covered_end_sequence, 2);
+    assert!(
+        context_compaction::select_next_summary_candidate(&limited, &[], 12_000, true).is_none()
+    );
+}
+
+#[test]
+fn deepseek_reasoning_is_preserved_only_for_matching_exact_assistant_rows() {
+    let conn = Connection::open_in_memory().unwrap();
+    create_tool_persistence_schema(&conn);
+    conn.execute_batch(
+        "
+        INSERT INTO chats
+          (id, title, model, reasoning_effort, created_at_ms, updated_at_ms)
+          VALUES ('chat_1', 'Chat', 'deepseek/deepseek-reasoner', 'medium', 1, 1);
+        INSERT INTO chat_messages
+          (id, chat_id, role, status, content, provider_id, reasoning_content,
+           sequence, created_at_ms, updated_at_ms)
+          VALUES
+            ('a', 'chat_1', 'assistant', 'done', 'response a',
+             'deepseek', '  exact fixture  ', 1, 1, 1),
+            ('b', 'chat_1', 'assistant', 'done', 'response b',
+             'openai', 'other provider fixture', 2, 1, 1);
+        ",
+    )
+    .unwrap();
+
+    let replay = replay::replay_messages_from_conn(&conn, "chat_1").unwrap();
+    assert_eq!(replay[0]["reasoning_content"], "  exact fixture  ");
+    assert!(replay[1].get("reasoning_content").is_none());
+}
+
 #[test]
 fn replay_uses_internal_tool_call_ids_for_assistant_and_tool_messages() {
     let conn = Connection::open_in_memory().unwrap();
@@ -822,7 +941,7 @@ fn bounded_replay_before_sequence_excludes_current_user_prompt() {
 
     let replay =
         replay::replay_messages_with_summary_and_exact_tail_budget_before_sequence_from_conn(
-            &conn, "chat_1", 64_000, 64_000, 3,
+            &conn, "chat_1", 64_000, 64_000, 3, false,
         )
         .unwrap();
 
@@ -892,7 +1011,8 @@ fn raw_summary_groups_keep_rows_that_provider_replay_sanitizes() {
             .any(|row| row.id == "msg_tool_orphan")
     );
 
-    let candidate = context_compaction::select_next_summary_candidate(&raw_groups, &[], 1).unwrap();
+    let candidate =
+        context_compaction::select_next_summary_candidate(&raw_groups, &[], 1, false).unwrap();
 
     assert_eq!(candidate.covered_start_sequence, 1);
     assert_eq!(candidate.covered_end_sequence, 3);
@@ -940,7 +1060,8 @@ fn raw_summary_tail_does_not_split_assistant_tool_call_group() {
         vec![vec![1], vec![2, 3]]
     );
 
-    let candidate = context_compaction::select_next_summary_candidate(&raw_groups, &[], 1).unwrap();
+    let candidate =
+        context_compaction::select_next_summary_candidate(&raw_groups, &[], 1, false).unwrap();
 
     assert_eq!(candidate.covered_start_sequence, 1);
     assert_eq!(candidate.covered_end_sequence, 1);
@@ -1001,7 +1122,8 @@ fn raw_summary_includes_stale_in_progress_rows_before_insert_validation() {
     .unwrap();
 
     let raw_groups = replay::raw_summary_groups_from_conn(&conn, "chat_1").unwrap();
-    let candidate = context_compaction::select_next_summary_candidate(&raw_groups, &[], 1).unwrap();
+    let candidate =
+        context_compaction::select_next_summary_candidate(&raw_groups, &[], 1, false).unwrap();
 
     assert_eq!(candidate.covered_start_sequence, 1);
     assert_eq!(candidate.covered_end_sequence, 3);

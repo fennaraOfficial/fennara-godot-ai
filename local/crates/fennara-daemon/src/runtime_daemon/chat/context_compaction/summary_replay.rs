@@ -50,6 +50,7 @@ fn synthetic_context_checkpoint(chunks: &[&ContextSummaryChunk]) -> ReplayRow {
         arguments_json: None,
         target_keys_json: None,
         tool_status: None,
+        deepseek_reasoning: None,
     }
 }
 
@@ -100,6 +101,7 @@ mod tests {
             arguments_json: None,
             target_keys_json: None,
             tool_status: None,
+            deepseek_reasoning: None,
         }
     }
 
