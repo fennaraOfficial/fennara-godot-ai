@@ -486,6 +486,9 @@ where
     let mut current_generation = assistant_generation;
     let mut overflow_retry_used = false;
     let mut overflow_recovery_retry_sent = false;
+    // This turn's completed assistant/tool exchanges, kept apart from the replay so the overflow
+    // retry can replace older history without dropping work already recorded and shown.
+    let mut turn_messages: Vec<Value> = Vec::new();
 
     let (final_usage, final_text, stored_assistant) = loop {
         let streamed = stream_one_assistant(
@@ -595,18 +598,47 @@ where
                             &trace,
                         ) {
                             replay_messages = messages;
-                            provider_messages = build_provider_messages(
+                            // The bounded replay holds only history older than this turn: reattach
+                            // the completed tool calls and results instead of restarting from the
+                            // original prompt and losing them.
+                            let retried = provider_messages_with_current_turn(
                                 &replay_messages,
                                 &model_message,
                                 &user_images,
                                 &prompt_context,
+                                &turn_messages,
                             );
-                            recovery_span.finish(
-                                "retrying",
-                                json!({ "replay_message_count": replay_messages.len() }),
+                            let retried_estimate = estimate_provider_input_tokens(
+                                &provider_settings,
+                                &model,
+                                &reasoning_effort,
+                                &retried,
                             );
-                            overflow_recovery_retry_sent = true;
-                            continue;
+                            if overflow_retry_fits(
+                                retried_estimate,
+                                budgets.provider_usable_input_tokens,
+                            ) {
+                                provider_messages = retried;
+                                recovery_span.finish(
+                                    "retrying",
+                                    json!({
+                                        "replay_message_count": replay_messages.len(),
+                                        "current_turn_message_count": turn_messages.len()
+                                    }),
+                                );
+                                overflow_recovery_retry_sent = true;
+                                continue;
+                            }
+                            trace.event_status(
+                                "context.overflow_recovery.summary",
+                                "skipped",
+                                json!({
+                                    "reason": "current_turn_over_budget",
+                                    "estimated_input_tokens": retried_estimate,
+                                    "provider_usable_input_tokens": budgets.provider_usable_input_tokens,
+                                    "current_turn_message_count": turn_messages.len()
+                                }),
+                            );
                         }
                     } else {
                         trace.event_status(
@@ -904,11 +936,13 @@ where
             }),
         );
         send_chat_updated(sender, request_id.clone(), &chat_id).await?;
-        provider_messages.push(assistant_tool_message(
+        let assistant_tool_entry = assistant_tool_message(
             &streamed.completion.content,
             model_tool_calls,
             deepseek_reasoning,
-        ));
+        );
+        provider_messages.push(assistant_tool_entry.clone());
+        turn_messages.push(assistant_tool_entry);
 
         match tool_loop::run_tool_calls(
             sender,
@@ -930,7 +964,8 @@ where
             ToolLoopResult::Completed {
                 provider_messages: tool_messages,
             } => {
-                provider_messages.extend(tool_messages);
+                provider_messages.extend(tool_messages.iter().cloned());
+                turn_messages.extend(tool_messages);
             }
             ToolLoopResult::Stopped => return Ok(()),
         }
@@ -1306,6 +1341,27 @@ fn assistant_tool_message(
     message
 }
 
+/// The retried transcript after replacing older history: the bounded replay plus the original user
+/// message, with this turn's completed assistant tool calls and tool results reattached.
+fn provider_messages_with_current_turn(
+    replay_messages: &[Value],
+    model_message: &str,
+    user_images: &[images::ChatImage],
+    prompt_context: &prompt::PromptRuntimeContext,
+    turn_messages: &[Value],
+) -> Vec<Value> {
+    let mut messages =
+        build_provider_messages(replay_messages, model_message, user_images, prompt_context);
+    messages.extend_from_slice(turn_messages);
+    messages
+}
+
+/// Whether a retried transcript is worth sending: an estimate that still exceeds the model's usable
+/// input budget means the retry would overflow again, so the caller reports the overflow instead.
+fn overflow_retry_fits(estimated_input_tokens: Option<u32>, usable_input_tokens: usize) -> bool {
+    !estimated_input_tokens.is_some_and(|tokens| tokens as usize > usable_input_tokens)
+}
+
 fn replay_messages_for_budget(
     chat_id: &str,
     budgets: Option<context_compaction::SummaryBudgets>,
@@ -1502,6 +1558,51 @@ mod tests {
                 .get("reasoning_content")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn overflow_retry_keeps_this_turns_completed_tool_work() {
+        let scope = store::ProjectScope {
+            project_path: None,
+            project_name: None,
+        };
+        let prompt_context = prompt::PromptRuntimeContext::from_turn(
+            crate::runtime_daemon::permissions::ApprovalMode::default(),
+            &scope,
+            None,
+        );
+        let replay = vec![json!({ "role": "user", "content": "older history" })];
+        let turn = vec![
+            assistant_tool_message("", vec![json!({"id": "call_1"})], None),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "read_file result"
+            }),
+        ];
+
+        let messages = provider_messages_with_current_turn(
+            &replay,
+            "current question",
+            &[],
+            &prompt_context,
+            &turn,
+        );
+
+        assert_eq!(messages[messages.len() - 2], turn[0]);
+        assert_eq!(messages[messages.len() - 1], turn[1]);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message["content"] == "current question")
+        );
+    }
+
+    #[test]
+    fn overflow_retry_is_skipped_when_the_turn_still_exceeds_the_budget() {
+        assert!(overflow_retry_fits(Some(100), 100));
+        assert!(overflow_retry_fits(None, 100));
+        assert!(!overflow_retry_fits(Some(101), 100));
     }
 
     #[test]
